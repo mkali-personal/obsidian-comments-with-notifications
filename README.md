@@ -54,11 +54,4 @@ Open **Settings → Community Plugins → Comments with Notification**.
 | **Your username** | The name others will tag with `#member/yourname` to notify you on this machine |
 | **Additional tags to follow** | Comma-separated list of extra tags to monitor (e.g. `physics-team, lab-members`) |
 
-## Installation
-
-1. Copy the `comments-with-notification` folder into your vault's `.obsidian/plugins/` directory
-2. Reload Obsidian
-3. Enable the plugin under **Settings → Community Plugins**
-4. Set your username in the plugin settings
-
 > **Note:** This plugin is desktop-only because it uses `os.hostname()` to identify the current machine.
