@@ -3,7 +3,7 @@
   "name": "Comments with Notification",
   "version": "1.0.0",
   "minAppVersion": "1.12.7",
-  "description": "Comment and notification system for shared Obsidian vaults.",
+  "description": "Comment and notification system for shared vaults.",
   "author": "mkali",
   "authorUrl": "https://github.com/mkali-personal",
   "isDesktopOnly": true
