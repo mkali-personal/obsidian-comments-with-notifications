@@ -5,6 +5,6 @@
   "minAppVersion": "0.15.0",
   "description": "Comment and notification system for shared Obsidian vaults.",
   "author": "mkali",
-  "authorUrl": "",
+  "authorUrl": "https://github.com/mkali-personal",
   "isDesktopOnly": true
 }
