@@ -10,10 +10,12 @@ const VIEW_TYPE = 'comments-with-notification-panel';
 //
 //   > [!comment] @creator → #member/name1 #member/name2
 //   > <!-- ts:1717123456789 -->
+//   > <!-- username:read -->
 //   > Comment content here.
 //
 // The title line encodes creator and tagged users.
-// The timestamp is stored as an HTML comment (invisible in rendered view).
+// The timestamp and read receipts are stored as HTML comments (invisible in
+// rendered view).
 
 function parseComments(filePath, content) {
   const comments = [];
@@ -35,22 +37,27 @@ function parseComments(filePath, content) {
 
     // Collect callout body (lines starting with >)
     let ts = 0;
+    const readBy    = [];
     const bodyLines = [];
     let j = i + 1;
     while (j < lines.length && /^>/.test(lines[j])) {
-      const body     = lines[j].replace(/^>\s?/, '');
-      const tsMatch  = body.match(/^<!--\s*ts:(\d+)\s*-->/);
-      if (tsMatch) { ts = parseInt(tsMatch[1], 10); }
-      else          { bodyLines.push(body); }
+      const body      = lines[j].replace(/^>\s?/, '');
+      const tsMatch   = body.match(/^<!--\s*ts:(\d+)\s*-->/);
+      const readMatch = body.match(/^<!--\s*(\S+):read\s*-->/);
+      if (tsMatch)        { ts = parseInt(tsMatch[1], 10); }
+      else if (readMatch) { readBy.push(readMatch[1]); }
+      else                { bodyLines.push(body); }
       j++;
     }
 
     comments.push({
       filePath,
-      lineFrom:    i,
+      lineFrom: i,
+      lineTo:   j - 1,
       creator,
       memberTags,
       ts,
+      readBy,
       preview: bodyLines.filter(l => l.trim()).join(' ').slice(0, 120),
     });
     i = j;
@@ -86,11 +93,10 @@ class CommentsPanel extends ItemView {
       return;
     }
 
-    const lastSeen   = this.plugin.getLastSeen();
     const subscribed = this.plugin.getSubscribedTags();
     const comments   = await this.plugin.scanComments();
     const unread     = comments
-      .filter(c => c.ts > lastSeen && c.memberTags.some(t => subscribed.includes(t)))
+      .filter(c => isUnread(c, subscribed))
       .sort((a, b) => b.ts - a.ts);
 
     // ── Header ──
@@ -100,7 +106,7 @@ class CommentsPanel extends ItemView {
       cls: 'cwn-count',
     });
 
-    const markBtn = header.createEl('button', { text: 'Mark as read', cls: 'cwn-btn' });
+    const markBtn = header.createEl('button', { text: 'Mark all as read', cls: 'cwn-btn' });
     markBtn.addEventListener('click', async () => {
       await this.plugin.markAsRead();
       await this.render();
@@ -132,9 +138,21 @@ class CommentsPanel extends ItemView {
         });
       }
 
-      item.addEventListener('click', () => this.plugin.navigateTo(c));
+      item.addEventListener('click', async () => {
+        await this.plugin.markCommentAsRead(c);
+        await this.plugin.navigateTo(c);
+        await this.render();
+        await this.plugin.updateBadge();
+      });
     }
   }
+}
+
+// ── Helpers ───────────────────────────────────────────────────────────────────
+
+function isUnread(comment, subscribed) {
+  return comment.memberTags.some(t => subscribed.includes(t)) &&
+         !subscribed.some(s => comment.readBy.includes(s));
 }
 
 // ── Settings tab ──────────────────────────────────────────────────────────────
@@ -190,7 +208,7 @@ class CommentsWithNotificationSettingTab extends PluginSettingTab {
 class CommentsWithNotificationPlugin extends Plugin {
   async onload() {
     this.hostname = os.hostname();
-    this.data     = await this.loadData() || { users: {}, lastSeen: {}, extraTags: {} };
+    this.data     = await this.loadData() || { users: {}, extraTags: {} };
     this._cache   = new Map(); // filePath → { mtime, comments }
 
     this._refreshPanel = debounce(async () => {
@@ -247,7 +265,6 @@ class CommentsWithNotificationPlugin extends Plugin {
   }
 
   getUsername()      { return this.data.users[this.hostname] || null; }
-  getLastSeen()      { return this.data.lastSeen[this.hostname] || 0; }
   getSubscribedTags() {
     const username = this.getUsername();
     const extra    = this.data.extraTags?.[this.hostname] || [];
@@ -256,18 +273,63 @@ class CommentsWithNotificationPlugin extends Plugin {
 
   async persistData() { await this.saveData(this.data); }
 
+  // Insert <!-- username:read --> after the <!-- ts:... --> line of a comment.
+  _findInsertLine(lines, lineFrom) {
+    for (let j = lineFrom + 1; j < lines.length; j++) {
+      if (!/^>/.test(lines[j])) break;
+      if (/^>\s*<!--\s*ts:\d+\s*-->/.test(lines[j])) return j + 1;
+    }
+    return lineFrom + 1;
+  }
+
+  async markCommentAsRead(comment) {
+    const username = this.getUsername();
+    if (!username || comment.readBy.includes(username)) return;
+    const file = this.app.vault.getAbstractFileByPath(comment.filePath);
+    if (!(file instanceof TFile)) return;
+    const content = await this.app.vault.read(file);
+    const lines   = content.split('\n');
+    lines.splice(this._findInsertLine(lines, comment.lineFrom), 0, `> <!-- ${username}:read -->`);
+    this._cache.delete(comment.filePath);
+    await this.app.vault.modify(file, lines.join('\n'));
+  }
+
   async markAsRead() {
-    this.data.lastSeen[this.hostname] = Date.now();
-    await this.persistData();
+    const subscribed = this.getSubscribedTags();
+    const username   = this.getUsername();
+    if (!username || !subscribed.length) return;
+
+    const comments = await this.scanComments();
+    const unread   = comments.filter(c => isUnread(c, subscribed));
+
+    // Group by file, process bottom-to-top within each file so line numbers stay valid.
+    const byFile = new Map();
+    for (const c of unread) {
+      if (!byFile.has(c.filePath)) byFile.set(c.filePath, []);
+      byFile.get(c.filePath).push(c);
+    }
+
+    for (const [filePath, fileComments] of byFile) {
+      const file = this.app.vault.getAbstractFileByPath(filePath);
+      if (!(file instanceof TFile)) continue;
+      const content = await this.app.vault.read(file);
+      const lines   = content.split('\n');
+      fileComments.sort((a, b) => b.lineFrom - a.lineFrom);
+      for (const c of fileComments) {
+        lines.splice(this._findInsertLine(lines, c.lineFrom), 0, `> <!-- ${username}:read -->`);
+      }
+      this._cache.delete(filePath);
+      await this.app.vault.modify(file, lines.join('\n'));
+    }
+
     await this.updateBadge();
   }
 
   async updateBadge() {
     const subscribed = this.getSubscribedTags();
     if (!subscribed.length) { this.ribbonIcon.removeClass('has-unread'); return; }
-    const lastSeen   = this.getLastSeen();
-    const comments   = await this.scanComments();
-    const hasUnread  = comments.some(c => c.ts > lastSeen && c.memberTags.some(t => subscribed.includes(t)));
+    const comments = await this.scanComments();
+    const hasUnread = comments.some(c => isUnread(c, subscribed));
     this.ribbonIcon.toggleClass('has-unread', hasUnread);
   }
 
@@ -306,7 +368,20 @@ class CommentsWithNotificationPlugin extends Plugin {
     await leaf.openFile(file);
     const editor = leaf.view?.editor;
     if (editor) {
-      const pos = { line: comment.lineFrom, ch: 0 };
+      // Scan the live editor content to find where the callout actually ends
+      // (it may have grown since the comment was parsed, e.g. a :read marker
+      // was just inserted). Place cursor outside so the callout renders prettily.
+      let actualLineTo = comment.lineFrom;
+      while (actualLineTo + 1 < editor.lineCount() &&
+             /^>/.test(editor.getLine(actualLineTo + 1))) {
+        actualLineTo++;
+      }
+      const afterCallout  = actualLineTo + 1;
+      const beforeCallout = comment.lineFrom - 1;
+      const target = afterCallout < editor.lineCount() ? afterCallout
+                   : beforeCallout >= 0               ? beforeCallout
+                   : comment.lineFrom;
+      const pos = { line: target, ch: 0 };
       editor.setCursor(pos);
       editor.scrollIntoView({ from: pos, to: pos }, true);
     }

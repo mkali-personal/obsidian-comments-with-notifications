@@ -1,7 +1,7 @@
 {
   "id": "comments-with-notification",
   "name": "Comments with Notification",
-  "version": "1.0.1",
+  "version": "1.1.0",
   "minAppVersion": "1.12.7",
   "description": "Comment and notification system for shared vaults.",
   "author": "mkali",
